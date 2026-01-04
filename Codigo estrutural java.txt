@@ -1,0 +1,224 @@
+/*
+===========================================================
+BANCO DE DADOS (schema.sql)
+===========================================================
+*/
+
+CREATE TABLE conta (
+  id BIGINT PRIMARY KEY,
+  nome VARCHAR(100) NOT NULL,
+  saldo DECIMAL(15,2) NOT NULL,
+  version BIGINT NOT NULL
+);
+
+ALTER TABLE conta
+ADD CONSTRAINT chk_saldo CHECK (saldo >= 0);
+
+INSERT INTO conta (id, nome, saldo, version) VALUES
+(1, 'Conta A', 1000.00, 0),
+(2, 'Conta B', 500.00, 0);
+
+
+/*
+===========================================================
+EJB MODULE - ENTIDADE
+===========================================================
+*/
+
+@Entity
+public class Conta {
+
+    @Id
+    private Long id;
+
+    private String nome;
+
+    private BigDecimal saldo;
+
+    // Campo essencial para optimistic locking
+    @Version
+    private Long version;
+
+    public void debitar(BigDecimal valor) {
+        this.saldo = this.saldo.subtract(valor);
+    }
+
+    public void creditar(BigDecimal valor) {
+        this.saldo = this.saldo.add(valor);
+    }
+
+    // getters e setters omitidos
+}
+
+
+/*
+===========================================================
+EJB MODULE - SERVIÇO (BUG CORRIGIDO)
+===========================================================
+*/
+
+@Stateless
+public class BeneficioEjbService {
+
+    @PersistenceContext
+    private EntityManager em;
+
+    /*
+     * Transação obrigatória:
+     * - garante atomicidade
+     * - rollback automático em erro
+     */
+    @TransactionAttribute(TransactionAttributeType.REQUIRED)
+    public void transferir(Long origemId, Long destinoId, BigDecimal valor) {
+
+        // Optimistic locking evita escrita concorrente silenciosa
+        Conta origem = em.find(Conta.class, origemId, LockModeType.OPTIMISTIC);
+        Conta destino = em.find(Conta.class, destinoId, LockModeType.OPTIMISTIC);
+
+        if (origem == null || destino == null) {
+            throw new IllegalArgumentException("Conta não encontrada");
+        }
+
+        // Validação de regra de negócio
+        if (origem.getSaldo().compareTo(valor) < 0) {
+            throw new RuntimeException("Saldo insuficiente");
+        }
+
+        // Atualização de estado dentro da transação
+        origem.debitar(valor);
+        destino.creditar(valor);
+
+        // Persistência sincronizada
+        em.merge(origem);
+        em.merge(destino);
+    }
+}
+
+
+/*
+===========================================================
+BACKEND SPRING BOOT - DTO
+===========================================================
+*/
+
+public class TransferenciaDTO {
+    private Long origemId;
+    private Long destinoId;
+    private BigDecimal valor;
+
+    // getters e setters
+}
+
+
+/*
+===========================================================
+BACKEND SPRING BOOT - CONTROLLER REST
+===========================================================
+*/
+
+@RestController
+@RequestMapping("/api")
+public class ContaController {
+
+    /*
+     * Backend não contém regra de negócio.
+     * Ele apenas delega para o EJB.
+     */
+    @EJB
+    private BeneficioEjbService beneficioEjbService;
+
+    @PostMapping("/transferencias")
+    public ResponseEntity<String> transferir(@RequestBody TransferenciaDTO dto) {
+
+        beneficioEjbService.transferir(
+            dto.getOrigemId(),
+            dto.getDestinoId(),
+            dto.getValor()
+        );
+
+        return ResponseEntity.ok("Transferência realizada com sucesso");
+    }
+}
+
+
+/*
+===========================================================
+TESTE DE CONCORRÊNCIA (OPTIMISTIC LOCKING)
+===========================================================
+*/
+
+@SpringBootTest
+public class BeneficioEjbServiceConcurrencyTest {
+
+    @Autowired
+    private BeneficioEjbService service;
+
+    @Test
+    void deveDetectarConcorrencia() throws Exception {
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        Runnable transferencia = () -> {
+            service.transferir(1L, 2L, new BigDecimal("100"));
+        };
+
+        Future<?> t1 = executor.submit(transferencia);
+        Future<?> t2 = executor.submit(transferencia);
+
+        // Uma transação deve funcionar
+        t1.get();
+
+        // A outra deve falhar por optimistic locking
+        assertThrows(ExecutionException.class, t2::get);
+    }
+}
+
+
+/*
+===========================================================
+FRONTEND ANGULAR (SERVICE + COMPONENT)
+===========================================================
+*/
+
+// conta.service.ts
+@Injectable({ providedIn: 'root' })
+export class ContaService {
+
+  constructor(private http: HttpClient) {}
+
+  transferir(payload: any) {
+    return this.http.post('/api/transferencias', payload);
+  }
+}
+
+// componente
+transferir() {
+  this.contaService.transferir(this.form.value)
+    .subscribe({
+      next: () => alert('Transferência realizada'),
+      error: err => alert(err.error)
+    });
+}
+
+
+/*
+===========================================================
+CI - GITHUB ACTIONS
+===========================================================
+*/
+
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - uses: actions/setup-java@v3
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - name: Build backend
+        run: mvn -B -f backend-module clean package

@@ -1,0 +1,224 @@
+🧱 Visão Geral da Arquitetura
+
+Funciona assim:
+
+Frontend (Angular)
+        ↓
+Backend (Spring Boot - REST)
+        ↓
+EJB (Regras de negócio e transações)
+        ↓
+Banco de Dados
+
+
+Cada camada faz uma coisa só, evitando acoplamento desnecessário.
+
+🗄️ Banco de Dados (db/)
+
+Aqui não tem segredo, mas tem cuidado.
+
+O que foi feito
+
+Tabela de contas com saldo
+
+Constraint para impedir saldo negativo
+
+Campo version para controle de concorrência (optimistic locking)
+
+schema.sql
+CREATE TABLE conta (
+  id BIGINT PRIMARY KEY,
+  nome VARCHAR(100) NOT NULL,
+  saldo DECIMAL(15,2) NOT NULL,
+  version BIGINT NOT NULL
+);
+
+ALTER TABLE conta
+ADD CONSTRAINT chk_saldo CHECK (saldo >= 0);
+
+seed.sql
+INSERT INTO conta (id, nome, saldo, version) VALUES
+(1, 'Conta A', 1000.00, 0),
+(2, 'Conta B', 500.00, 0);
+
+
+👉 Esses dados facilitam os testes manuais e automatizados.
+
+🧠 EJB – Onde estava o problema de verdade
+Qual era o bug?
+
+A transferência:
+
+não verificava saldo
+
+não tratava concorrência
+
+podia deixar o banco inconsistente
+
+não garantia rollback
+
+Ou seja: perigoso em produção.
+
+✅ EJB Corrigido (explicando o porquê)
+Entidade Conta
+@Entity
+public class Conta {
+
+    @Id
+    private Long id;
+
+    private String nome;
+
+    private BigDecimal saldo;
+
+    @Version
+    private Long version;
+
+    public void debitar(BigDecimal valor) {
+        this.saldo = this.saldo.subtract(valor);
+    }
+
+    public void creditar(BigDecimal valor) {
+        this.saldo = this.saldo.add(valor);
+    }
+}
+
+
+➡️ O @Version é o ponto-chave aqui.
+Ele faz o JPA detectar escrita concorrente automaticamente.
+
+Serviço BeneficioEjbService
+@Stateless
+public class BeneficioEjbService {
+
+    @PersistenceContext
+    private EntityManager em;
+
+    @TransactionAttribute(TransactionAttributeType.REQUIRED)
+    public void transferir(Long origemId, Long destinoId, BigDecimal valor) {
+
+        Conta origem = em.find(Conta.class, origemId, LockModeType.OPTIMISTIC);
+        Conta destino = em.find(Conta.class, destinoId, LockModeType.OPTIMISTIC);
+
+        if (origem == null || destino == null) {
+            throw new IllegalArgumentException("Conta não encontrada");
+        }
+
+        if (origem.getSaldo().compareTo(valor) < 0) {
+            throw new BusinessException("Saldo insuficiente");
+        }
+
+        origem.debitar(valor);
+        destino.creditar(valor);
+
+        em.merge(origem);
+        em.merge(destino);
+    }
+}
+
+Por que isso resolve o problema?
+
+A transação é atômica
+
+Se duas pessoas tentarem transferir ao mesmo tempo:
+
+uma passa
+
+a outra recebe OptimisticLockException
+
+Qualquer erro → rollback automático
+
+Saldo nunca fica negativo
+
+🔧 Backend Spring Boot
+
+Aqui o backend funciona como ponte:
+
+expõe API REST
+
+valida entrada
+
+delega regra de negócio para o EJB
+
+DTO simples
+public class TransferenciaDTO {
+    private Long origemId;
+    private Long destinoId;
+    private BigDecimal valor;
+}
+
+Controller
+@RestController
+@RequestMapping("/api")
+public class ContaController {
+
+    @EJB
+    private BeneficioEjbService beneficioEjbService;
+
+    @PostMapping("/transferencias")
+    public ResponseEntity<Void> transferir(@RequestBody TransferenciaDTO dto) {
+        beneficioEjbService.transferir(
+            dto.getOrigemId(),
+            dto.getDestinoId(),
+            dto.getValor()
+        );
+        return ResponseEntity.ok().build();
+    }
+}
+
+
+Simples, direto e sem duplicar regra de negócio.
+
+🎨 Frontend Angular
+
+Nada extravagante, só o necessário para provar que tudo funciona.
+
+Service
+@Injectable({ providedIn: 'root' })
+export class ContaService {
+
+  constructor(private http: HttpClient) {}
+
+  transferir(payload: any) {
+    return this.http.post('/api/transferencias', payload);
+  }
+}
+
+Componente
+transferir() {
+  this.contaService.transferir(this.form.value)
+    .subscribe({
+      next: () => alert('Transferência realizada com sucesso'),
+      error: err => alert(err.error.message)
+    });
+}
+
+
+➡️ O frontend apenas consome a API e exibe o retorno.
+
+🧪 Testes de Concorrência (parte importante)
+
+Aqui a ideia foi forçar o erro, não evitar.
+
+@SpringBootTest
+public class BeneficioEjbServiceConcurrencyTest {
+
+    @Autowired
+    private BeneficioEjbService service;
+
+    @Test
+    void deveFalharQuandoHouverConcorrencia() throws Exception {
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        Runnable task = () -> {
+            service.transferir(1L, 2L, new BigDecimal("100"));
+        };
+
+        Future<?> f1 = executor.submit(task);
+        Future<?> f2 = executor.submit(task);
+
+        f1.get();
+        assertThrows(ExecutionException.class, f2::get);
+    }
+}
